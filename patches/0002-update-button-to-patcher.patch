@@ -1,0 +1,86 @@
+diff --git a/wezterm-gui/src/settings_window.rs b/wezterm-gui/src/settings_window.rs
+index ecba807..4743d89 100644
+--- a/wezterm-gui/src/settings_window.rs
++++ b/wezterm-gui/src/settings_window.rs
+@@ -471,6 +471,54 @@ fn repaint_open_settings(refresh: bool) {
+     }
+ }
+ 
++/// The patcher this build hands updates to. It is installed beside the
++/// user's data by the patching repository, not by the release installer.
++fn patcher_script() -> Option<PathBuf> {
++    if let Some(path) = std::env::var_os("THINKTERM_PATCHER") {
++        let path = PathBuf::from(path);
++        if path.is_file() {
++            return Some(path);
++        }
++    }
++    let base = std::env::var_os("THINKTERM_PATCHER_DIR")
++        .map(PathBuf::from)
++        .or_else(|| {
++            std::env::var_os("LOCALAPPDATA")
++                .map(|p| PathBuf::from(p).join("ThinkTerm").join("patcher"))
++        })?;
++    let name = if cfg!(windows) {
++        "run-patcher.ps1"
++    } else {
++        "run-patcher.sh"
++    };
++    let script = base.join(name);
++    script.is_file().then_some(script)
++}
++
++fn launch_patcher(script: &Path) -> anyhow::Result<()> {
++    #[cfg(windows)]
++    {
++        Command::new("powershell.exe")
++            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
++            .arg(script)
++            .arg("--latest")
++            .current_dir(script.parent().unwrap_or_else(|| Path::new(".")))
++            .spawn()
++            .context("starting the ThinkTerm patcher")?;
++        Ok(())
++    }
++    #[cfg(not(windows))]
++    {
++        Command::new("sh")
++            .arg(script)
++            .arg("--latest")
++            .current_dir(script.parent().unwrap_or_else(|| Path::new(".")))
++            .spawn()
++            .context("starting the ThinkTerm patcher")?;
++        Ok(())
++    }
++}
++
+ /// Start installing `release`, unless an install already runs. Its progress
+ /// and outcome land in `UPDATE_INSTALL`, for the Update page and the update
+ /// capsule of every window alike.
+@@ -482,6 +530,26 @@ fn start_update_install_with(
+     if matches!(update_install(), Some(UpdateInstall::Running { .. })) {
+         return;
+     }
++    // A patched build must never let the stock installer replace it: the
++    // next release would silently drop the patches. Hand the update to the
++    // patcher instead, which rebuilds the same patches at the new tag.
++    if let Some(script) = patcher_script() {
++        let version = release.tag_name.trim_start_matches('v').to_string();
++        set_update_install(Some(UpdateInstall::Running {
++            version,
++            progress: None,
++            download_started: None,
++        }));
++        repaint_open_settings(false);
++        crate::frontend::front_end().invalidate_all_windows();
++        if let Err(err) = launch_patcher(&script) {
++            set_update_install(Some(UpdateInstall::Failed {
++                error: format!("starting the patcher: {err:#}"),
++            }));
++            repaint_open_settings(true);
++        }
++        return;
++    }
+     use crate::update::InstallLock;
+     let mut guard = match crate::update::InstallGuard::acquire(&release) {
+         Ok(InstallLock::Acquired(guard)) => guard,

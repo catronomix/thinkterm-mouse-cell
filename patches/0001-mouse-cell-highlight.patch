@@ -1,0 +1,157 @@
+diff --git a/config/src/config.rs b/config/src/config.rs
+index e140bba..82c65c9 100644
+--- a/config/src/config.rs
++++ b/config/src/config.rs
+@@ -773,6 +773,13 @@ pub struct Config {
+     #[dynamic(default = "default_true")]
+     pub hide_mouse_cursor_when_typing: bool,
+ 
++    /// If true, the mouse pointer is hidden over a terminal grid and the
++    /// cell under it is outlined, so the character it points at is always
++    /// clear. The outline is a thin theme-aware glow and does not tint the
++    /// text beneath it.
++    #[dynamic(default = "default_true")]
++    pub mouse_cell_highlight: bool,
++
+     /// If non-zero, specifies the period (in seconds) at which various
+     /// statistics are logged.  Note that there is a minimum period of
+     /// 10 seconds.
+diff --git a/wezterm-gui/src/termwindow/mouseevent.rs b/wezterm-gui/src/termwindow/mouseevent.rs
+index 06b3ac8..56942a3 100644
+--- a/wezterm-gui/src/termwindow/mouseevent.rs
++++ b/wezterm-gui/src/termwindow/mouseevent.rs
+@@ -2131,7 +2131,7 @@ impl super::TermWindow {
+         }
+     }
+ 
+-    fn click_position_for_pane(
++    pub(crate) fn click_position_for_pane(
+         &self,
+         event: &MouseEvent,
+         pane: &Arc<dyn Pane>,
+@@ -10099,12 +10099,18 @@ impl super::TermWindow {
+                 && column <= pos.left + pos.width
+         };
+         let cell = (row, column);
++        let cell_changed = pointer_cell_before != Some(cell);
+         let is_over = move |pos: &PositionedPane| covers(pos, cell);
+         // A move that takes the mouse into another pane: the one under it
+         // now did not have it a move ago. Kept track of during a drag too,
+         // so the pane a drag ends over is not entered by the next nudge.
+         let crossed_into = if matches!(event.kind, WMEK::Move) {
+             self.last_pointer_cell = Some(cell);
++            if cell_changed && self.config.mouse_cell_highlight {
++                // The outline follows the pointer one cell at a time; no
++                // terminal output is needed to move it.
++                context.invalidate();
++            }
+             panes
+                 .iter()
+                 .find(|pos| is_over(pos))
+@@ -10288,15 +10294,22 @@ impl super::TermWindow {
+             || event.coords.y < 0
+             || event.coords.y as usize > self.dimensions.pixel_height;
+ 
+-        context.set_cursor(Some(if self.current_highlight.is_some() {
+-            // When hovering over a hyperlink, show an appropriate
+-            // mouse cursor to give the cue that it is clickable
+-            MouseCursor::Hand
+-        } else if pane.is_mouse_grabbed() || outside_window {
+-            MouseCursor::Arrow
++        if self.config.mouse_cell_highlight {
++            // The cell outline says where the pointer is, and a text I-beam
++            // over it only obscures the character. Links keep their
++            // underline, so the pointer is hidden there too.
++            context.set_cursor(None);
+         } else {
+-            MouseCursor::Text
+-        }));
++            context.set_cursor(Some(if self.current_highlight.is_some() {
++                // When hovering over a hyperlink, show an appropriate
++                // mouse cursor to give the cue that it is clickable
++                MouseCursor::Hand
++            } else if pane.is_mouse_grabbed() || outside_window {
++                MouseCursor::Arrow
++            } else {
++                MouseCursor::Text
++            }));
++        }
+ 
+         let event_trigger_type = match &event.kind {
+             WMEK::Press(press) => {
+diff --git a/wezterm-gui/src/termwindow/render/pane.rs b/wezterm-gui/src/termwindow/render/pane.rs
+index 29731d0..5ab1ec0 100644
+--- a/wezterm-gui/src/termwindow/render/pane.rs
++++ b/wezterm-gui/src/termwindow/render/pane.rs
+@@ -3357,6 +3357,71 @@ impl crate::TermWindow {
+                     content_bottom,
+                 )?;
+             }
++            // The cell under the pointer: a thin glow that leaves the
++            // character in it untouched. Drawn last, so no row or
++            // scrollbar hides it, and clipped exactly like the rows.
++            if render.term_window.config.mouse_cell_highlight
++                && page.is_none()
++                && render.term_window.current_mouse_buttons.is_empty()
++                && !render.term_window.content_view_foreground()
++            {
++                if let Some(event) = render.term_window.current_mouse_event.as_ref() {
++                    let click = render
++                        .term_window
++                        .click_position_for_pane(event, &pos.pane, pos);
++                    let pane_row = click.row;
++                    let pane_col = click.column as i64;
++                    if pane_row >= 0
++                        && pane_row < render_dims.viewport_rows as i64
++                        && pane_col >= 0
++                        && pane_col < render_dims.cols as i64
++                    {
++                        let cell_w = pane_render_metrics.cell_size.width.max(1) as f32;
++                        let cell_h = pane_render_metrics.cell_size.height.max(1) as f32;
++                        let x = left_pixel_x + pane_col as f32 * cell_w;
++                        let y = pane_top_pixel_y - scroll_px + pane_row as f32 * cell_h;
++                        let dark_ground =
++                            palette.background.to_linear().relative_luminance() < 0.5;
++                        let (line, glow) = if dark_ground {
++                            (
++                                LinearRgba::with_components(0.93, 0.93, 0.93, 0.92),
++                                LinearRgba::with_components(0.93, 0.93, 0.93, 0.14),
++                            )
++                        } else {
++                            (
++                                LinearRgba::with_components(0.10, 0.10, 0.10, 0.92),
++                                LinearRgba::with_components(0.10, 0.10, 0.10, 0.14),
++                            )
++                        };
++                        let edges = |x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32| {
++                            [
++                                euclid::rect(x0, y0, x1 - x0, thickness),
++                                euclid::rect(x0, y1 - thickness, x1 - x0, thickness),
++                                euclid::rect(x0, y0, thickness, y1 - y0),
++                                euclid::rect(x1 - thickness, y0, thickness, y1 - y0),
++                            ]
++                        };
++                        let mut outline = HeapQuadAllocator::default();
++                        {
++                            let mut outline_layers =
++                                TripleLayerQuadAllocator::Heap(&mut outline);
++                            // A 2px soft ring under a 1px line: a glow that
++                            // does not wash out the character.
++                            for r in edges(x - 1.0, y - 1.0, x + cell_w + 1.0, y + cell_h + 1.0, 2.0) {
++                                render
++                                    .term_window
++                                    .filled_rectangle(&mut outline_layers, 2, r, glow)?;
++                            }
++                            for r in edges(x, y, x + cell_w, y + cell_h, 1.0) {
++                                render
++                                    .term_window
++                                    .filled_rectangle(&mut outline_layers, 2, r, line)?;
++                            }
++                        }
++                        outline.apply_to_clipped_at(render.layers, 0.0, 0.0, pane_clip, 1.0)?;
++                    }
++                }
++            }
+             if let Some(generation) = output_generation {
+                 render
+                     .term_window

@@ -1,0 +1,53 @@
+# Patcher runtime state and build cache
+work/
+target/
+backups/
+state.json
+*.log
+
+# Package output
+dist/
+*.zip
+
+# Rust / Cargo build artifacts
+**/target/
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.rlib
+*.rmeta
+*.obj
+*.o
+
+# PowerShell / editor crash files
+*.tmp
+*.temp
+*.bak
+*.orig
+*.rej
+*.swp
+*.swo
+*~
+
+# Local project config and secrets
+.env
+.env.*
+!.env.example
+.devteam/
+*.pem
+*.key
+*.pfx
+*.p12
+secrets*
+keys.env
+
+# Editors and OS cruft
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+Thumbs.db
+Desktop.ini
+.DS_Store
