@@ -80,10 +80,18 @@ index 06b3ac8..56942a3 100644
          let event_trigger_type = match &event.kind {
              WMEK::Press(press) => {
 diff --git a/wezterm-gui/src/termwindow/render/pane.rs b/wezterm-gui/src/termwindow/render/pane.rs
-index 29731d0..5ab1ec0 100644
+index 29731d0..ecf5f9b 100644
 --- a/wezterm-gui/src/termwindow/render/pane.rs
 +++ b/wezterm-gui/src/termwindow/render/pane.rs
-@@ -3357,6 +3357,71 @@ impl crate::TermWindow {
+@@ -1,6 +1,6 @@
+ use crate::tab_icons::RgbExt as _;
+ use crate::quad::{
+-    HeapQuadAllocator, QuadClipRect, QuadTrait, TripleLayerQuadAllocator,
++    HeapQuadAllocator, QuadBlend, QuadClipRect, QuadTrait, TripleLayerQuadAllocator,
+     TripleLayerQuadAllocatorTrait,
+ };
+ use crate::selection::SelectionRange;
+@@ -3357,6 +3357,144 @@ impl crate::TermWindow {
                      content_bottom,
                  )?;
              }
@@ -100,52 +108,125 @@ index 29731d0..5ab1ec0 100644
 +                        .term_window
 +                        .click_position_for_pane(event, &pos.pane, pos);
 +                    let pane_row = click.row;
-+                    let pane_col = click.column as i64;
++                    let cell_w = pane_render_metrics.cell_size.width.max(1) as f32;
++                    let cell_h = pane_render_metrics.cell_size.height.max(1) as f32;
++                    // `click_position_for_pane` rounds the column because it
++                    // is the text cursor's insertion point. The highlight
++                    // needs the cell *containing* the pointer, so undo that
++                    // rounding: a raw offset past half a cell belongs to the
++                    // cell before the rounded one.
++                    let raw_x = (click.x_pixel_offset as f32).max(0.0).min(cell_w);
++                    let signed_x = if raw_x > cell_w * 0.5 {
++                        raw_x - cell_w
++                    } else {
++                        raw_x
++                    };
++                    let local_x = click.column as f32 * cell_w + signed_x;
++                    let pane_col = (local_x / cell_w).floor() as i64;
 +                    if pane_row >= 0
 +                        && pane_row < render_dims.viewport_rows as i64
 +                        && pane_col >= 0
 +                        && pane_col < render_dims.cols as i64
 +                    {
-+                        let cell_w = pane_render_metrics.cell_size.width.max(1) as f32;
-+                        let cell_h = pane_render_metrics.cell_size.height.max(1) as f32;
 +                        let x = left_pixel_x + pane_col as f32 * cell_w;
 +                        let y = pane_top_pixel_y - scroll_px + pane_row as f32 * cell_h;
 +                        let dark_ground =
 +                            palette.background.to_linear().relative_luminance() < 0.5;
-+                        let (line, glow) = if dark_ground {
++                        let (r, g, b) = if dark_ground {
++                            (0.93, 0.93, 0.93)
++                        } else {
++                            (0.10, 0.10, 0.10)
++                        };
++                        let x_offset = local_x - pane_col as f32 * cell_w;
++                        let y_offset =
++                            (click.y_pixel_offset as f32).max(0.0).min(cell_h);
++                        let line = LinearRgba::with_components(r, g, b, 0.82);
++
++                        // A radial glow centred on the pointer itself. The
++                        // radius follows the cell's diagonal, so a tall cell
++                        // gets the same visual falloff horizontally as
++                        // vertically instead of a narrow stripe.
++                        let pointer_x = x + x_offset;
++                        let pointer_y = y + y_offset;
++                        let radius =
++                            ((cell_w * cell_w + cell_h * cell_h).sqrt() * 0.55).max(4.0);
++                        let (blend, glow_color) = if dark_ground {
++                            // Add light: the dark palette gets brighter.
 +                            (
-+                                LinearRgba::with_components(0.93, 0.93, 0.93, 0.92),
-+                                LinearRgba::with_components(0.93, 0.93, 0.93, 0.14),
++                                QuadBlend::Add,
++                                LinearRgba::with_components(r, g, b, 1.0),
 +                            )
 +                        } else {
++                            // Subtract light: the light palette gets darker.
 +                            (
-+                                LinearRgba::with_components(0.10, 0.10, 0.10, 0.92),
-+                                LinearRgba::with_components(0.10, 0.10, 0.10, 0.14),
++                                QuadBlend::Over,
++                                LinearRgba::with_components(0.08, 0.08, 0.08, 1.0),
 +                            )
 +                        };
-+                        let edges = |x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32| {
-+                            [
-+                                euclid::rect(x0, y0, x1 - x0, thickness),
-+                                euclid::rect(x0, y1 - thickness, x1 - x0, thickness),
-+                                euclid::rect(x0, y0, thickness, y1 - y0),
-+                                euclid::rect(x1 - thickness, y0, thickness, y1 - y0),
-+                            ]
++                        const STEPS: usize = 48;
++                        let falloff = 4.0_f32;
++                        let norm = |t: f32| {
++                            ((-falloff * t).exp() - (-falloff).exp())
++                                / (1.0 - (-falloff).exp())
 +                        };
++                        let mut glow = HeapQuadAllocator::default();
++                        {
++                            let mut glow_layers =
++                                TripleLayerQuadAllocator::Heap(&mut glow);
++                            glow_layers.set_blend(2, blend);
++                            let peak = if dark_ground { 0.42 } else { 0.34 };
++                            for i in (0..STEPS).rev() {
++                                let t = (i + 1) as f32 / STEPS as f32;
++                                let next = ((i + 2) as f32 / STEPS as f32).min(1.0);
++                                let alpha = peak * (norm(t) - norm(next)).max(0.0);
++                                if alpha <= 0.0 {
++                                    continue;
++                                }
++                                let r = radius * t;
++                                render.term_window.fill_rounded_rectangle(
++                                    &mut glow_layers,
++                                    2,
++                                    euclid::rect(
++                                        pointer_x - r,
++                                        pointer_y - r,
++                                        r * 2.0,
++                                        r * 2.0,
++                                    ),
++                                    LinearRgba::with_components(
++                                        glow_color.0,
++                                        glow_color.1,
++                                        glow_color.2,
++                                        alpha,
++                                    ),
++                                    r,
++                                )?;
++                            }
++                        }
++                        let cell_clip = QuadClipRect::from_top_left_pixels(
++                            x,
++                            y,
++                            x + cell_w,
++                            y + cell_h,
++                            &render.term_window.dimensions,
++                        );
++                        glow.apply_to_clipped(render.layers, cell_clip, 1.0)?;
++
 +                        let mut outline = HeapQuadAllocator::default();
 +                        {
 +                            let mut outline_layers =
 +                                TripleLayerQuadAllocator::Heap(&mut outline);
-+                            // A 2px soft ring under a 1px line: a glow that
-+                            // does not wash out the character.
-+                            for r in edges(x - 1.0, y - 1.0, x + cell_w + 1.0, y + cell_h + 1.0, 2.0) {
-+                                render
-+                                    .term_window
-+                                    .filled_rectangle(&mut outline_layers, 2, r, glow)?;
-+                            }
-+                            for r in edges(x, y, x + cell_w, y + cell_h, 1.0) {
-+                                render
-+                                    .term_window
-+                                    .filled_rectangle(&mut outline_layers, 2, r, line)?;
++                            for rect in [
++                                euclid::rect(x, y, cell_w, 1.0),
++                                euclid::rect(x, y + cell_h - 1.0, cell_w, 1.0),
++                                euclid::rect(x, y, 1.0, cell_h),
++                                euclid::rect(x + cell_w - 1.0, y, 1.0, cell_h),
++                            ] {
++                                render.term_window.filled_rectangle(
++                                    &mut outline_layers,
++                                    2,
++                                    rect,
++                                    line,
++                                )?;
 +                            }
 +                        }
 +                        outline.apply_to_clipped_at(render.layers, 0.0, 0.0, pane_clip, 1.0)?;
