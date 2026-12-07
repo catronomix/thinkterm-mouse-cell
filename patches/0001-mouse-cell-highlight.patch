@@ -17,7 +17,7 @@ index e140bba..82c65c9 100644
      /// statistics are logged.  Note that there is a minimum period of
      /// 10 seconds.
 diff --git a/wezterm-gui/src/termwindow/mouseevent.rs b/wezterm-gui/src/termwindow/mouseevent.rs
-index 06b3ac8..56942a3 100644
+index 06b3ac8..2685af7 100644
 --- a/wezterm-gui/src/termwindow/mouseevent.rs
 +++ b/wezterm-gui/src/termwindow/mouseevent.rs
 @@ -2131,7 +2131,7 @@ impl super::TermWindow {
@@ -29,20 +29,14 @@ index 06b3ac8..56942a3 100644
          &self,
          event: &MouseEvent,
          pane: &Arc<dyn Pane>,
-@@ -10099,12 +10099,18 @@ impl super::TermWindow {
-                 && column <= pos.left + pos.width
-         };
-         let cell = (row, column);
-+        let cell_changed = pointer_cell_before != Some(cell);
-         let is_over = move |pos: &PositionedPane| covers(pos, cell);
-         // A move that takes the mouse into another pane: the one under it
-         // now did not have it a move ago. Kept track of during a drag too,
+@@ -10105,6 +10105,12 @@ impl super::TermWindow {
          // so the pane a drag ends over is not entered by the next nudge.
          let crossed_into = if matches!(event.kind, WMEK::Move) {
              self.last_pointer_cell = Some(cell);
-+            if cell_changed && self.config.mouse_cell_highlight {
-+                // The outline follows the pointer one cell at a time; no
-+                // terminal output is needed to move it.
++            if self.config.mouse_cell_highlight {
++                // The glow is continuous, not one cell at a time: repaint on
++                // every move so its centre follows the pointer instead of
++                // waiting for the rounded cell to change.
 +                context.invalidate();
 +            }
              panes
@@ -80,7 +74,7 @@ index 06b3ac8..56942a3 100644
          let event_trigger_type = match &event.kind {
              WMEK::Press(press) => {
 diff --git a/wezterm-gui/src/termwindow/render/pane.rs b/wezterm-gui/src/termwindow/render/pane.rs
-index 29731d0..ecf5f9b 100644
+index 29731d0..68a43a5 100644
 --- a/wezterm-gui/src/termwindow/render/pane.rs
 +++ b/wezterm-gui/src/termwindow/render/pane.rs
 @@ -1,6 +1,6 @@
@@ -91,7 +85,7 @@ index 29731d0..ecf5f9b 100644
      TripleLayerQuadAllocatorTrait,
  };
  use crate::selection::SelectionRange;
-@@ -3357,6 +3357,144 @@ impl crate::TermWindow {
+@@ -3357,6 +3357,135 @@ impl crate::TermWindow {
                      content_bottom,
                  )?;
              }
@@ -104,25 +98,15 @@ index 29731d0..ecf5f9b 100644
 +                && !render.term_window.content_view_foreground()
 +            {
 +                if let Some(event) = render.term_window.current_mouse_event.as_ref() {
-+                    let click = render
-+                        .term_window
-+                        .click_position_for_pane(event, &pos.pane, pos);
-+                    let pane_row = click.row;
 +                    let cell_w = pane_render_metrics.cell_size.width.max(1) as f32;
 +                    let cell_h = pane_render_metrics.cell_size.height.max(1) as f32;
-+                    // `click_position_for_pane` rounds the column because it
-+                    // is the text cursor's insertion point. The highlight
-+                    // needs the cell *containing* the pointer, so undo that
-+                    // rounding: a raw offset past half a cell belongs to the
-+                    // cell before the rounded one.
-+                    let raw_x = (click.x_pixel_offset as f32).max(0.0).min(cell_w);
-+                    let signed_x = if raw_x > cell_w * 0.5 {
-+                        raw_x - cell_w
-+                    } else {
-+                        raw_x
-+                    };
-+                    let local_x = click.column as f32 * cell_w + signed_x;
++                    // Paint-space arithmetic, not the text cursor's rounded
++                    // click column: the glow must follow the cell containing
++                    // the pointer, and its centre must stay in that cell.
++                    let local_x = event.coords.x as f32 - left_pixel_x;
++                    let local_y = event.coords.y as f32 - (pane_top_pixel_y - scroll_px);
 +                    let pane_col = (local_x / cell_w).floor() as i64;
++                    let pane_row = (local_y / cell_h).floor() as i64;
 +                    if pane_row >= 0
 +                        && pane_row < render_dims.viewport_rows as i64
 +                        && pane_col >= 0
@@ -137,9 +121,10 @@ index 29731d0..ecf5f9b 100644
 +                        } else {
 +                            (0.10, 0.10, 0.10)
 +                        };
-+                        let x_offset = local_x - pane_col as f32 * cell_w;
-+                        let y_offset =
-+                            (click.y_pixel_offset as f32).max(0.0).min(cell_h);
++                        let x_offset = (local_x - pane_col as f32 * cell_w)
++                            .clamp(0.0, cell_w);
++                        let y_offset = (local_y - pane_row as f32 * cell_h)
++                            .clamp(0.0, cell_h);
 +                        let line = LinearRgba::with_components(r, g, b, 0.82);
 +
 +                        // A radial glow centred on the pointer itself. The
